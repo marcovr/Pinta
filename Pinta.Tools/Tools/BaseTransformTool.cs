@@ -25,6 +25,7 @@
 // THE SOFTWARE.
 
 using System;
+using System.Collections.Generic;
 using Cairo;
 using Pinta.Core;
 
@@ -41,19 +42,34 @@ public abstract class BaseTransformTool : BaseTool
 	private bool is_scaling = false;
 	private bool using_mouse = false;
 
+	private SelectionHistoryItem? hist;
+	private readonly IWorkspaceService workspace;
+	private readonly RectangleHandle handle;
+	private readonly IToolService tools;
+
+
 	/// <summary>
 	/// Initializes a new instance of the <see cref="BaseTransformTool"/> class.
 	/// </summary>
 	public BaseTransformTool (IServiceProvider services) : base (services)
 	{
+		workspace = services.GetService<IWorkspaceService> ();
+		handle = new (workspace) { InvertIfNegative = true };
+		tools = services.GetService<IToolService> ();
+		workspace.SelectionChanged += AfterSelectionChange;
 	}
+
+	public override IEnumerable<IToolHandle> Handles => [handle];
 
 	protected override void OnMouseDown (
 		Document document,
 		ToolMouseEventArgs e)
 	{
-		if (IsActive)
+		// Ignore extra button clicks while drawing
+		if (IsActive || handle.IsDragging)
 			return;
+
+		handle.BeginDrag (e.PointDouble, document.ImageSize);
 
 		original_point = e.PointDouble;
 
@@ -76,6 +92,8 @@ public abstract class BaseTransformTool : BaseTool
 		Document document,
 		ToolMouseEventArgs e)
 	{
+		UpdateCursor(e.WindowPoint);
+
 		if (!IsActive || !using_mouse)
 			return;
 
@@ -97,7 +115,20 @@ public abstract class BaseTransformTool : BaseTool
 
 		transform.InitIdentity ();
 
-		if (is_scaling) {
+		if (handle.IsDragging) {
+			handle.UpdateDrag (e.PointDouble, e.IsShiftPressed);
+			var target = handle.Rectangle;
+
+			double sx = target.Width / source_rect.Width;
+			double sy = target.Height / source_rect.Height;
+
+			// no need for constrain check, as the handle already does that
+
+			transform.Translate (target.X, target.Y);
+			transform.Scale (sx, sy);
+			transform.Translate (-source_rect.X, -source_rect.Y);
+		}
+		else if (is_scaling) {
 
 			double sx = (c1.X + dx) / c1.X;
 			double sy = (c1.Y + dy) / c1.Y;
@@ -133,11 +164,40 @@ public abstract class BaseTransformTool : BaseTool
 		Document document,
 		ToolMouseEventArgs e)
 	{
+		UpdateCursor(e.WindowPoint);
+
 		if (!IsActive || !using_mouse)
 			return;
 
 		OnFinishTransform (document, transform);
+
+		if (handle.IsDragging) {
+			OnDragEnd(document, e);
+		}
 	}
+
+	private void OnDragEnd(Document document, ToolMouseEventArgs e)
+	{
+		if (handle.HasDragged (e.PointDouble)) {
+			handle.EndDrag ();
+		} else {
+			// If the user didn't move the mouse, they want to deselect
+
+			// Mark as being done interactive drawing before invoking the deselect action.
+			// This will allow AfterSelectionChanged() to clear the selection.
+			handle.EndDrag ();
+
+			if (hist != null) {
+				// Roll back any changes made to the selection, e.g. in OnMouseDown().
+				hist.Undo ();
+
+				hist = null;
+			}
+
+			PintaCore.Actions.Edit.Deselect.Activate ();
+		}
+	}
+
 
 	protected override bool OnKeyDown (
 		Document document,
@@ -214,5 +274,88 @@ public abstract class BaseTransformTool : BaseTool
 
 	private bool IsActive
 		=> is_dragging || is_rotating || is_scaling;
+
+	protected override void OnBuildToolBar (Gtk.Box tb)
+	{
+		base.OnBuildToolBar (tb);
+		workspace.SelectionHandler.BuildToolbar (tb, Settings);
+	}
+
+	protected override void OnSaveSettings (ISettingsService settings)
+	{
+		base.OnSaveSettings (settings);
+		workspace.SelectionHandler.OnSaveSettings (settings);
+	}
+
+	protected virtual void DrawShape (Document document, RectangleD r, Layer l)
+	{
+		document.Selection.CreateRectangleSelection (r);
+	}
+
+	private void ReDraw (Document document)
+	{
+		document.Selection.Visible = true;
+
+		ShowHandles (true);
+
+		RectangleD rect = handle.Rectangle;
+		DrawShape (document, rect, document.Layers.SelectionLayer);
+	}
+
+	private void ShowHandles (bool visible)
+	{
+		handle.Active = visible;
+	}
+
+	private void UpdateCursor (PointD viewPos)
+	{
+		Gdk.Cursor? cursor = handle.Active ?
+			handle.GetCursorAtPoint (viewPos) :
+			null;
+
+		SetCursor (cursor ?? DefaultCursor);
+	}
+
+	protected override void OnActivated (Document? document)
+	{
+		base.OnActivated (document);
+
+		// When entering the tool, update the selection handles from the
+		// document's current selection.
+		if (document is null) return;
+
+		LoadFromDocument (document);
+	}
+
+	protected override void OnAfterUndo (Document document)
+	{
+		base.OnAfterUndo (document);
+		LoadFromDocument (document);
+	}
+
+	protected override void OnAfterRedo (Document document)
+	{
+		base.OnAfterRedo (document);
+		LoadFromDocument (document);
+	}
+
+	private void AfterSelectionChange (object? sender, EventArgs event_args)
+	{
+		if (handle.IsDragging || !workspace.HasOpenDocuments)
+			return;
+
+		// TODO: Try to remove this ActiveDocument call
+		LoadFromDocument (workspace.ActiveDocument);
+	}
+
+	/// <summary>
+	/// Initialize from the document's selection.
+	/// </summary>
+	private void LoadFromDocument (Document document)
+	{
+		DocumentSelection selection = document.Selection;
+		handle.Rectangle = selection.HandleBounds;
+		ShowHandles (document.Selection.Visible && tools.CurrentTool == this);
+	}
 }
 
